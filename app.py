@@ -16,7 +16,12 @@ from PySide6.QtWidgets import (
     QMessageBox, QGroupBox, QComboBox
 )
 
-APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "PyRemoteDesktop"
+if sys.platform == "darwin":
+    APP_DIR = Path.home() / "Library" / "Application Support" / "PyRemoteDesktop"
+elif os.getenv("APPDATA"):
+    APP_DIR = Path(os.getenv("APPDATA")) / "PyRemoteDesktop"
+else:
+    APP_DIR = Path.home() / ".config" / "PyRemoteDesktop"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 CERT_FILE = APP_DIR / "host_cert.pem"
 KEY_FILE = APP_DIR / "host_key.pem"
