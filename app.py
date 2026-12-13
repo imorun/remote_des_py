@@ -1,6 +1,22 @@
 import sys, os, ssl, socket, struct, json, threading, time, hashlib, secrets, base64
 from pathlib import Path
 
+def initialize_windows_com():
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.OleInitialize.restype = ctypes.c_long
+        ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+        hr = ole32.OleInitialize(None)
+        if hr not in (0, 1):
+            raise OSError(f"COM初期化に失敗しました: 0x{hr & 0xffffffff:08X}")
+    except (OSError, AttributeError) as error:
+        print("Windows COM初期化警告:", error)
+
+initialize_windows_com()
+
 import cv2
 import mss
 import numpy as np
@@ -96,6 +112,15 @@ def get_local_ip():
         s.close()
 
 def resolve_key(name):
+    if sys.platform == "darwin":
+        eisu_key = KeyCode.from_vk(102)
+        kana_key = KeyCode.from_vk(104)
+    elif sys.platform == "win32":
+        eisu_key = KeyCode.from_vk(0xF0)
+        kana_key = KeyCode.from_vk(0x15)
+    else:
+        eisu_key = KeyCode.from_char(" ")
+        kana_key = KeyCode.from_char(" ")
     special = {
         "enter": Key.enter, "space": Key.space, "tab": Key.tab,
         "backspace": Key.backspace, "delete": Key.delete, "esc": Key.esc,
@@ -107,8 +132,10 @@ def resolve_key(name):
         "scrolllock": Key.scroll_lock, "pause": Key.pause,
         "win": Key.cmd, "meta": Key.cmd, "cmd": Key.cmd, "super": Key.cmd,
         "menu": Key.menu,
-        "kanji": KeyCode.from_vk(0x19), "convert": KeyCode.from_vk(0x1C),
-        "non_convert": KeyCode.from_vk(0x1D), "kana": KeyCode.from_vk(0x15)
+        "eisu": eisu_key, "alphanumeric": eisu_key,
+        "kana": kana_key, "kanji": kana_key,
+        "convert": KeyCode.from_vk(0x1C),
+        "non_convert": KeyCode.from_vk(0x1D)
     }
     special.update({f"f{number}": getattr(Key, f"f{number}") for number in range(1, 13)})
     return special.get(name.lower(), name)
@@ -235,10 +262,10 @@ class HostServer(QThread):
                     frame = np.array(sct.grab(monitor))
                     frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
                     h, w = frame.shape[:2]
-                    scale = min(1.0, 1920 / w, 1080 / h)
+                    scale = min(1.0, 2560 / w, 1440 / h)
                     if scale < 1:
                         frame = cv2.resize(frame, (int(w*scale), int(h*scale)), interpolation=cv2.INTER_AREA)
-                    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
+                    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
                     if ok:
                         send_packet(conn, {"type": "frame", "w": frame.shape[1], "h": frame.shape[0],
                                            "jpg": base64.b64encode(encoded).decode("ascii")}, self.send_lock)
@@ -346,12 +373,22 @@ class ScreenView(QLabel):
         self.setStyleSheet("background:#111;color:#ddd;border:1px solid #444;")
         self.current_size = (1920, 1080)
         self.control_enabled = False
+        self.source_image = None
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
 
     def set_frame(self, qimg):
         self.current_size = (qimg.width(), qimg.height())
-        self.setPixmap(QPixmap.fromImage(qimg).scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.source_image = qimg
+        self._refresh_pixmap()
+
+    def _refresh_pixmap(self):
+        if self.source_image is None:
+            return
+        scaled = QPixmap.fromImage(self.source_image).scaled(
+            self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+        self.setPixmap(scaled)
 
     def _coords(self, pos):
         pix = self.pixmap()
@@ -380,6 +417,11 @@ class ScreenView(QLabel):
         if self.control_enabled:
             self.input_event.emit({"type":"mouse","x":.5,"y":.5,"action":"scroll","delta":int(ev.angleDelta().y()/120)})
     def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key_Escape:
+            window = self.window()
+            if isinstance(window, MainWindow) and window.isFullScreen():
+                window.toggle_fullscreen()
+                return
         if self.control_enabled and not ev.isAutoRepeat():
             key = self._key_name(ev)
             if key: self.input_event.emit({"type":"key","key":key,"action":"down"})
@@ -388,6 +430,22 @@ class ScreenView(QLabel):
             key = self._key_name(ev)
             if key: self.input_event.emit({"type":"key","key":key,"action":"up"})
     def _key_name(self, ev):
+        try:
+            native_key = ev.nativeVirtualKey()
+        except (AttributeError, RuntimeError):
+            native_key = 0
+        if sys.platform == "darwin":
+            if native_key == 102:
+                return "eisu"
+            if native_key == 104:
+                return "kana"
+        elif sys.platform == "win32":
+            if native_key == 0xF0:
+                return "eisu"
+            if native_key == 0x15:
+                return "kana"
+            if native_key == 0x19:
+                return "kanji"
         mapping = {Qt.Key_Return:"enter",Qt.Key_Enter:"enter",Qt.Key_Space:"space",
                    Qt.Key_Tab:"tab",Qt.Key_Backspace:"backspace",Qt.Key_Delete:"delete",
                    Qt.Key_Escape:"esc",Qt.Key_Up:"up",Qt.Key_Down:"down",
@@ -403,7 +461,7 @@ class ScreenView(QLabel):
 
     def resizeEvent(self, ev):
         if self.pixmap():
-            self.setPixmap(self.pixmap().scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self._refresh_pixmap()
         super().resizeEvent(ev)
 
 
@@ -968,9 +1026,9 @@ class MobileWebServer(QThread):
                             t=time.time()
                             frame=np.array(sct.grab(mon))
                             frame=cv2.cvtColor(frame,cv2.COLOR_BGRA2BGR)
-                            h,w=frame.shape[:2]; scale=min(1.0,1920/w,1080/h)
+                            h,w=frame.shape[:2]; scale=min(1.0,2560/w,1440/h)
                             if scale<1: frame=cv2.resize(frame,(int(w*scale),int(h*scale)),interpolation=cv2.INTER_AREA)
-                            ok,enc=cv2.imencode(".jpg",frame,[cv2.IMWRITE_JPEG_QUALITY,72])
+                            ok,enc=cv2.imencode(".jpg",frame,[cv2.IMWRITE_JPEG_QUALITY,88])
                             if ok: await send_bytes(enc.tobytes())
                             await asyncio.sleep(max(0,1/20-(time.time()-t)))
                 cap=asyncio.create_task(capture())
@@ -1183,6 +1241,7 @@ class MainWindow(QMainWindow):
         self.mobile_server = None
         self.keyboard_server = None
         self.client = None
+        self.fullscreen_before = None
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
         self.build_host_tab()
@@ -1250,13 +1309,23 @@ class MainWindow(QMainWindow):
         form.addRow(self.connect_btn, self.disconnect_btn)
         form.addRow("状態", self.client_status)
         layout.addWidget(group)
-        toolbar = QHBoxLayout()
+        self.client_group = group
+        toolbar_widget = QWidget()
+        toolbar = QHBoxLayout(toolbar_widget)
+        toolbar.setContentsMargins(0, 0, 0, 0)
         self.control_check = QCheckBox("遠隔操作を有効にする")
         self.control_check.setEnabled(False)
         self.control_check.toggled.connect(self.toggle_control)
         toolbar.addWidget(self.control_check)
         toolbar.addWidget(QLabel("※無効時は画面を見るだけです"))
-        layout.addLayout(toolbar)
+        self.maximize_btn = QPushButton("ウィンドウ最大化")
+        self.fullscreen_btn = QPushButton("画面を全画面表示")
+        self.maximize_btn.clicked.connect(self.toggle_maximized)
+        self.fullscreen_btn.clicked.connect(self.toggle_fullscreen)
+        toolbar.addWidget(self.maximize_btn)
+        toolbar.addWidget(self.fullscreen_btn)
+        self.client_toolbar = toolbar_widget
+        layout.addWidget(toolbar_widget)
         self.screen = ScreenView()
         self.screen.input_event.connect(self.send_input)
         layout.addWidget(self.screen, 1)
@@ -1418,6 +1487,37 @@ class MainWindow(QMainWindow):
         if self.client and self.control_check.isChecked():
             try: self.client.send(event)
             except Exception: pass
+
+    def toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+            self.maximize_btn.setText("ウィンドウ最大化")
+        else:
+            self.showMaximized()
+            self.maximize_btn.setText("最大化を解除")
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            self.tabs.tabBar().show()
+            if hasattr(self, "client_group"):
+                self.client_group.show()
+                self.client_toolbar.show()
+            self.fullscreen_btn.setText("画面を全画面表示")
+        else:
+            self.tabs.setCurrentIndex(1)
+            self.tabs.tabBar().hide()
+            if hasattr(self, "client_group"):
+                self.client_group.hide()
+                self.client_toolbar.hide()
+            self.showFullScreen()
+            self.fullscreen_btn.setText("全画面を解除")
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key_Escape and self.isFullScreen():
+            self.toggle_fullscreen()
+            return
+        super().keyPressEvent(ev)
 
     def closeEvent(self, event):
         if not self.disconnect_remote():
