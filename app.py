@@ -24,7 +24,7 @@ import soundcard as sc
 from pynput.mouse import Controller as MouseController, Button
 from pynput.keyboard import Controller as KeyboardController, Key, KeyCode
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSettings
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
@@ -99,6 +99,20 @@ def create_certificate():
 def certificate_fingerprint():
     pem = CERT_FILE.read_bytes()
     der = ssl.PEM_cert_to_DER_cert(pem.decode())
+    return hashlib.sha256(der).hexdigest().upper()
+
+def normalize_fingerprint(text):
+    fingerprint = str(text).replace(":", "").replace(" ", "").replace("-", "").strip().upper()
+    if len(fingerprint) == 64:
+        try:
+            int(fingerprint, 16)
+            return fingerprint
+        except ValueError:
+            pass
+    return ""
+
+def fingerprint_from_pem(pem_bytes):
+    der = ssl.PEM_cert_to_DER_cert(pem_bytes.decode("ascii"))
     return hashlib.sha256(der).hexdigest().upper()
 
 def get_local_ip():
@@ -221,7 +235,13 @@ class HostServer(QThread):
                         conn.close()
                         self.client = None
                         continue
-                    send_packet(conn, {"type": "auth_result", "ok": True, "message": "接続しました"})
+                    send_packet(conn, {
+                        "type": "auth_result",
+                        "ok": True,
+                        "message": "接続しました",
+                        "certificate_fingerprint": certificate_fingerprint(),
+                        "certificate_pem": CERT_FILE.read_text(encoding="ascii")
+                    })
                     conn.settimeout(None)
                     self.connected.emit(True)
                     self.status.emit(f"接続中: {addr[0]}")
@@ -303,6 +323,7 @@ class ClientConnection(QThread):
     status = Signal(str)
     frame = Signal(object)
     disconnected = Signal()
+    certificate = Signal(str, str)
 
     def __init__(self, host, port, password, fingerprint, parent=None):
         super().__init__(parent)
@@ -333,12 +354,20 @@ class ClientConnection(QThread):
             self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
             cert = self.sock.getpeercert(binary_form=True)
             actual = hashlib.sha256(cert).hexdigest().upper()
-            if not self.expected_fp or not secrets.compare_digest(actual, self.expected_fp):
+            if self.expected_fp and not secrets.compare_digest(actual, self.expected_fp):
                 raise RuntimeError("証明書フィンガープリントが一致しません。接続先PCに表示された値を確認してください。")
             send_packet(self.sock, {"type": "auth", "password": self.password})
             result = recv_packet(self.sock)
             if not result.get("ok"):
                 raise RuntimeError(result.get("message", "認証に失敗しました"))
+            delivered_fp = normalize_fingerprint(
+                result.get("certificate_fingerprint", actual)
+            )
+            if delivered_fp:
+                if not secrets.compare_digest(delivered_fp, actual):
+                    raise RuntimeError("ホストから配信された証明書がTLS証明書と一致しません。")
+                delivered_pem = str(result.get("certificate_pem", ""))
+                self.certificate.emit(delivered_fp, delivered_pem)
             self.sock.settimeout(None)
             self.status.emit("接続完了")
             while self.running:
@@ -979,7 +1008,11 @@ class MobileWebServer(QThread):
                 if not approved or not self.approved:
                     await ws.send_json({"type":"auth_result","ok":False,"message":"接続が拒否またはタイムアウトしました"})
                     await ws.close(); return ws
-                await ws.send_json({"type":"auth_result","ok":True})
+                await ws.send_json({
+                    "type":"auth_result","ok":True,
+                    "certificate_fingerprint":certificate_fingerprint(),
+                    "certificate_pem":CERT_FILE.read_text(encoding="ascii")
+                })
                 ws["control"]=False; ws["audio"]=False
                 send_lock=asyncio.Lock()
                 async def send_bytes(data):
@@ -1147,7 +1180,11 @@ class KeyboardWebServer(QThread):
                 if not approved or not self.approved:
                     await ws.send_json({"type":"auth_result","ok":False,"message":"接続が拒否またはタイムアウトしました"})
                     await ws.close(); return ws
-                await ws.send_json({"type":"auth_result","ok":True})
+                await ws.send_json({
+                    "type":"auth_result","ok":True,
+                    "certificate_fingerprint":certificate_fingerprint(),
+                    "certificate_pem":CERT_FILE.read_text(encoding="ascii")
+                })
                 ws["control"]=False
                 self.status.emit(f"キーボード接続中: {request.remote}")
                 async for msg in ws:
@@ -1242,11 +1279,13 @@ class MainWindow(QMainWindow):
         self.keyboard_server = None
         self.client = None
         self.fullscreen_before = None
+        self.settings = QSettings("PyRemoteDesktop", "PyRemoteDesktop")
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
         self.build_host_tab()
         self.build_client_tab()
         self.approval_request.connect(self.ask_approval)
+        QTimer.singleShot(0, self.auto_fill_certificate)
 
     def build_host_tab(self):
         page = QWidget(); layout = QVBoxLayout(page)
@@ -1297,7 +1336,9 @@ class MainWindow(QMainWindow):
         self.remote_password = QLineEdit(); self.remote_password.setEchoMode(QLineEdit.Password)
         self.remote_fp = QLineEdit(); self.remote_fp.setPlaceholderText("ホストに表示されたSHA-256を貼り付け")
         self.import_cert = QPushButton("証明書ファイルから読み込む")
+        self.auto_cert = QPushButton("証明書を自動入力")
         self.import_cert.clicked.connect(self.import_certificate)
+        self.auto_cert.clicked.connect(lambda: self.auto_fill_certificate(show_result=True))
         self.connect_btn = QPushButton("接続")
         self.disconnect_btn = QPushButton("切断"); self.disconnect_btn.setEnabled(False)
         self.client_status = QLabel("未接続")
@@ -1306,6 +1347,7 @@ class MainWindow(QMainWindow):
         form.addRow("パスワード", self.remote_password)
         form.addRow("証明書SHA-256", self.remote_fp)
         form.addRow("", self.import_cert)
+        form.addRow("", self.auto_cert)
         form.addRow(self.connect_btn, self.disconnect_btn)
         form.addRow("状態", self.client_status)
         layout.addWidget(group)
@@ -1417,18 +1459,36 @@ class MainWindow(QMainWindow):
             return
         try:
             Path(path).write_bytes(CERT_FILE.read_bytes())
+            fingerprint = certificate_fingerprint()
+            self.settings.setValue("last_certificate_path", str(path))
+            self.settings.setValue("last_certificate_fingerprint", fingerprint)
             QMessageBox.information(self, "証明書", f"証明書を保存しました。\n{path}")
         except Exception as error:
             QMessageBox.warning(self, "証明書", f"証明書の保存に失敗しました。\n{error}")
 
     def connect_remote(self):
-        if not self.remote_host.text().strip() or not self.remote_password.text() or not self.remote_fp.text().strip():
-            QMessageBox.warning(self, "入力不足", "接続先・パスワード・証明書SHA-256を入力してください。"); return
-        self.client = ClientConnection(self.remote_host.text().strip(), self.remote_port.value(),
-                                       self.remote_password.text(), self.remote_fp.text())
+        host = self.remote_host.text().strip()
+        port = self.remote_port.value()
+        if not host or not self.remote_password.text():
+            QMessageBox.warning(self, "入力不足", "接続先とパスワードを入力してください。"); return
+
+        fingerprint = normalize_fingerprint(self.remote_fp.text())
+        if not fingerprint:
+            saved = normalize_fingerprint(
+                self.settings.value(f"known_certificate/{host}/{port}", "")
+            )
+            if saved:
+                fingerprint = saved
+                self.remote_fp.setText(saved)
+
+        self.client = ClientConnection(host, port,
+                                       self.remote_password.text(), fingerprint)
         self.client.status.connect(self.on_client_status)
         self.client.frame.connect(self.screen.set_frame)
         self.client.disconnected.connect(self.on_disconnected)
+        self.client.certificate.connect(
+            lambda fingerprint, pem: self.receive_host_certificate(host, port, fingerprint, pem)
+        )
         self.client.start()
         self.connect_btn.setEnabled(False); self.disconnect_btn.setEnabled(True)
 
@@ -1441,12 +1501,120 @@ class MainWindow(QMainWindow):
             return
         try:
             pem = Path(path).read_bytes()
-            der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
-            fingerprint = hashlib.sha256(der).hexdigest().upper()
+            fingerprint = fingerprint_from_pem(pem)
             self.remote_fp.setText(fingerprint)
+            self.settings.setValue("last_certificate_path", str(path))
+            self.settings.setValue("last_certificate_fingerprint", fingerprint)
             QMessageBox.information(self, "証明書", "証明書からフィンガープリントを読み込みました。")
         except Exception as error:
             QMessageBox.warning(self, "証明書", f"有効なPEM証明書を読み込めませんでした。\n{error}")
+
+    def receive_host_certificate(self, host, port, fingerprint, pem):
+        fingerprint = normalize_fingerprint(fingerprint)
+        if not fingerprint:
+            return
+        self.remote_fp.setText(fingerprint)
+        previous = normalize_fingerprint(
+            self.settings.value(f"known_certificate/{host}/{port}", "")
+        )
+        self.settings.setValue(f"known_certificate/{host}/{port}", fingerprint)
+        self.settings.setValue("last_certificate_fingerprint", fingerprint)
+        if pem:
+            trusted_dir = APP_DIR / "trusted_certificates"
+            trusted_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = hashlib.sha256(f"{host}:{port}".encode("utf-8")).hexdigest()[:16]
+            trusted_file = trusted_dir / f"{safe_name}.pem"
+            try:
+                trusted_file.write_text(pem, encoding="ascii")
+                self.settings.setValue(f"trusted_certificate_path/{host}/{port}", str(trusted_file))
+            except Exception:
+                pass
+        if previous and previous != fingerprint:
+            self.client_status.setText("証明書が変更されています")
+
+    def auto_fill_certificate(self, show_result=False):
+        candidates = []
+
+        clipboard_fp = normalize_fingerprint(
+            QApplication.clipboard().text()
+        )
+        if clipboard_fp:
+            self.remote_fp.setText(clipboard_fp)
+            if show_result:
+                QMessageBox.information(
+                    self, "証明書",
+                    "クリップボードのSHA-256を自動入力しました。"
+                )
+            return
+
+        host = self.remote_host.text().strip()
+        port = self.remote_port.value()
+        if host:
+            trusted_path = str(
+                self.settings.value(
+                    f"trusted_certificate_path/{host}/{port}", ""
+                )
+            ).strip()
+            if trusted_path:
+                candidates.append(Path(trusted_path))
+
+        last_path = str(self.settings.value("last_certificate_path", "")).strip()
+        if last_path:
+            candidates.append(Path(last_path))
+
+        for folder_name in ("Downloads", "Desktop", "Documents"):
+            folder = Path.home() / folder_name
+            if not folder.exists():
+                continue
+            for suffix in ("*.pem", "*.crt", "*.cer"):
+                candidates.extend(
+                    path for path in folder.glob(suffix)
+                    if "pyremotedesktop" in path.name.lower()
+                    or "host-cert" in path.name.lower()
+                    or "host_cert" in path.name.lower()
+                )
+
+        seen = set()
+        for candidate in candidates:
+            try:
+                path = candidate.resolve()
+            except OSError:
+                continue
+            if str(path) in seen or not path.is_file():
+                continue
+            seen.add(str(path))
+            try:
+                fingerprint = fingerprint_from_pem(path.read_bytes())
+                self.remote_fp.setText(fingerprint)
+                self.settings.setValue("last_certificate_path", str(path))
+                self.settings.setValue("last_certificate_fingerprint", fingerprint)
+                if show_result:
+                    QMessageBox.information(
+                        self, "証明書",
+                        f"証明書を自動入力しました。\n{path}"
+                    )
+                return
+            except Exception:
+                continue
+
+        saved_fp = normalize_fingerprint(
+            self.settings.value("last_certificate_fingerprint", "")
+        )
+        if saved_fp:
+            self.remote_fp.setText(saved_fp)
+            if show_result:
+                QMessageBox.information(
+                    self, "証明書",
+                    "直前に使用した証明書のSHA-256を自動入力しました。"
+                )
+            return
+
+        if show_result:
+            QMessageBox.information(
+                self, "証明書",
+                "自動入力できる証明書またはSHA-256が見つかりませんでした。\n"
+                "「証明書ファイルから読み込む」を使用してください。"
+            )
 
     def on_client_status(self, message):
         self.client_status.setText(message)
