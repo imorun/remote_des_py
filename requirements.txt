@@ -1,0 +1,9 @@
+PySide6>=6.7
+mss>=9.0
+opencv-python>=4.9
+numpy>=1.26
+pynput>=1.7.7
+cryptography>=42.0
+pyinstaller>=6.8
+aiohttp>=3.9
+SoundCard>=0.4.3
