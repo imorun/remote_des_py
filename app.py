@@ -13,7 +13,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLineEdit, QPushButton, QLabel, QSpinBox, QCheckBox, QTabWidget,
-    QMessageBox, QGroupBox, QComboBox
+    QMessageBox, QGroupBox, QComboBox, QFileDialog
 )
 
 if sys.platform == "darwin":
@@ -105,7 +105,8 @@ def resolve_key(name):
         "pagedown": Key.page_down, "capslock": Key.caps_lock,
         "insert": Key.insert, "printscreen": Key.print_screen,
         "scrolllock": Key.scroll_lock, "pause": Key.pause,
-        "win": Key.cmd, "menu": Key.menu,
+        "win": Key.cmd, "meta": Key.cmd, "cmd": Key.cmd, "super": Key.cmd,
+        "menu": Key.menu,
         "kanji": KeyCode.from_vk(0x19), "convert": KeyCode.from_vk(0x1C),
         "non_convert": KeyCode.from_vk(0x1D), "kana": KeyCode.from_vk(0x15)
     }
@@ -392,7 +393,12 @@ class ScreenView(QLabel):
                    Qt.Key_Escape:"esc",Qt.Key_Up:"up",Qt.Key_Down:"down",
                    Qt.Key_Left:"left",Qt.Key_Right:"right",Qt.Key_Shift:"shift",
                    Qt.Key_Control:"ctrl",Qt.Key_Alt:"alt",Qt.Key_Home:"home",
-                   Qt.Key_End:"end",Qt.Key_PageUp:"pageup",Qt.Key_PageDown:"pagedown"}
+                   Qt.Key_End:"end",Qt.Key_PageUp:"pageup",Qt.Key_PageDown:"pagedown",
+                   Qt.Key_Meta:"win",Qt.Key_CapsLock:"capslock",Qt.Key_Insert:"insert",
+                   Qt.Key_Print:"printscreen",Qt.Key_ScrollLock:"scrolllock",
+                   Qt.Key_Pause:"pause"}
+        if Qt.Key_F1 <= ev.key() <= Qt.Key_F12:
+            return f"f{ev.key() - Qt.Key_F1 + 1}"
         return mapping.get(ev.key(), ev.text() if ev.text() else None)
 
     def resizeEvent(self, ev):
@@ -1200,6 +1206,12 @@ class MainWindow(QMainWindow):
         self.keyboard_address = QLabel(f"キーボードURL: https://{get_local_ip()}:{DEFAULT_PORT+2}/")
         self.fp_label = QLineEdit(); self.fp_label.setReadOnly(True)
         self.fp_label.setPlaceholderText("ホスト開始後に表示")
+        self.copy_fp = QPushButton("SHA-256をコピー")
+        self.export_cert = QPushButton("証明書を保存")
+        self.copy_fp.setEnabled(False)
+        self.export_cert.setEnabled(False)
+        self.copy_fp.clicked.connect(self.copy_fingerprint)
+        self.export_cert.clicked.connect(self.export_certificate)
         form.addRow("接続パスワード", self.host_password)
         form.addRow("", self.show_pw)
         form.addRow("ポート", self.port)
@@ -1207,6 +1219,7 @@ class MainWindow(QMainWindow):
         form.addRow("スマホ接続URL", self.mobile_address)
         form.addRow("キーボード専用URL", self.keyboard_address)
         form.addRow("証明書SHA-256", self.fp_label)
+        form.addRow(self.copy_fp, self.export_cert)
         form.addRow(self.host_start, self.host_stop)
         form.addRow("状態", self.host_status)
         layout.addWidget(group)
@@ -1224,6 +1237,8 @@ class MainWindow(QMainWindow):
         self.remote_port = QSpinBox(); self.remote_port.setRange(1,65535); self.remote_port.setValue(DEFAULT_PORT)
         self.remote_password = QLineEdit(); self.remote_password.setEchoMode(QLineEdit.Password)
         self.remote_fp = QLineEdit(); self.remote_fp.setPlaceholderText("ホストに表示されたSHA-256を貼り付け")
+        self.import_cert = QPushButton("証明書ファイルから読み込む")
+        self.import_cert.clicked.connect(self.import_certificate)
         self.connect_btn = QPushButton("接続")
         self.disconnect_btn = QPushButton("切断"); self.disconnect_btn.setEnabled(False)
         self.client_status = QLabel("未接続")
@@ -1231,6 +1246,7 @@ class MainWindow(QMainWindow):
         form.addRow("ポート", self.remote_port)
         form.addRow("パスワード", self.remote_password)
         form.addRow("証明書SHA-256", self.remote_fp)
+        form.addRow("", self.import_cert)
         form.addRow(self.connect_btn, self.disconnect_btn)
         form.addRow("状態", self.client_status)
         layout.addWidget(group)
@@ -1270,6 +1286,8 @@ class MainWindow(QMainWindow):
         self.local_address.setText(f"LANアドレス: {get_local_ip()}:{self.port.value()}")
         self.mobile_address.setText(f"スマホURL: https://{get_local_ip()}:{self.port.value()+1}/")
         self.keyboard_address.setText(f"キーボードURL: https://{get_local_ip()}:{self.port.value()+2}/")
+        self.copy_fp.setEnabled(True)
+        self.export_cert.setEnabled(True)
 
     def stop_host(self):
         threads = [t for t in (self.host_server, self.mobile_server, self.keyboard_server) if t is not None]
@@ -1295,6 +1313,8 @@ class MainWindow(QMainWindow):
         self.keyboard_server = None
         self.host_start.setEnabled(True)
         self.host_stop.setEnabled(False)
+        self.copy_fp.setEnabled(False)
+        self.export_cert.setEnabled(False)
         self.host_status.setText("停止中")
         return True
 
@@ -1308,6 +1328,30 @@ class MainWindow(QMainWindow):
         else:
             if self.host_server: self.host_server.decide(answer == QMessageBox.Yes)
 
+    def copy_fingerprint(self):
+        fingerprint = self.fp_label.text().strip()
+        if not fingerprint:
+            QMessageBox.warning(self, "証明書", "ホストを開始して証明書のフィンガープリントを生成してください。")
+            return
+        QApplication.clipboard().setText(fingerprint)
+        QMessageBox.information(self, "証明書", "証明書のSHA-256をクリップボードにコピーしました。")
+
+    def export_certificate(self):
+        if not CERT_FILE.exists():
+            QMessageBox.warning(self, "証明書", "ホスト証明書がまだ作成されていません。")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "ホスト証明書を保存", "PyRemoteDesktop-host-cert.pem",
+            "PEM証明書 (*.pem);;すべてのファイル (*.*)"
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_bytes(CERT_FILE.read_bytes())
+            QMessageBox.information(self, "証明書", f"証明書を保存しました。\n{path}")
+        except Exception as error:
+            QMessageBox.warning(self, "証明書", f"証明書の保存に失敗しました。\n{error}")
+
     def connect_remote(self):
         if not self.remote_host.text().strip() or not self.remote_password.text() or not self.remote_fp.text().strip():
             QMessageBox.warning(self, "入力不足", "接続先・パスワード・証明書SHA-256を入力してください。"); return
@@ -1318,6 +1362,22 @@ class MainWindow(QMainWindow):
         self.client.disconnected.connect(self.on_disconnected)
         self.client.start()
         self.connect_btn.setEnabled(False); self.disconnect_btn.setEnabled(True)
+
+    def import_certificate(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "ホスト証明書を選択", "",
+            "PEM証明書 (*.pem *.crt *.cer);;すべてのファイル (*.*)"
+        )
+        if not path:
+            return
+        try:
+            pem = Path(path).read_bytes()
+            der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
+            fingerprint = hashlib.sha256(der).hexdigest().upper()
+            self.remote_fp.setText(fingerprint)
+            QMessageBox.information(self, "証明書", "証明書からフィンガープリントを読み込みました。")
+        except Exception as error:
+            QMessageBox.warning(self, "証明書", f"有効なPEM証明書を読み込めませんでした。\n{error}")
 
     def on_client_status(self, message):
         self.client_status.setText(message)
